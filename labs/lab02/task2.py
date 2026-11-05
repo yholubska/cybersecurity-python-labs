@@ -39,30 +39,50 @@ class Alert:
 
 def load_blacklist(path: Path) -> set[str]:
     """Читає чорний список доменів: по одному в рядку."""
-    with path.open(encoding="utf-8") as file:
-        return {line.strip().lower() for line in file if line.strip()}
+    blacklist = set()
+    if path.exists():
+        try:
+            with path.open(encoding="utf-8") as file:
+                blacklist = {line.strip().lower() for line in file if line.strip()}
+        except OSError:
+            pass
+    return blacklist
 
 
 def read_dns_log(path: Path) -> Iterator[DnsRecord]:
     """Читає CSV-журнал по одному рядку (генератор) і пропускає зіпсовані."""
-    with path.open(encoding="utf-8", newline="") as file:
-        for number, row in enumerate(csv.DictReader(file), start=2):
-            try:
-                record = DnsRecord(
-                    timestamp=datetime.fromisoformat(row["Timestamp"]),
-                    client_ip=row["ClientIP"].strip(),
-                    domain=row["Domain"].strip().lower(),
-                    query_type=row["QueryType"].strip().upper(),
-                )
-            except (KeyError, ValueError, AttributeError):
-                logger.warning("Рядок %d пропущено: некоректні дані", number)
-                continue
-            ip_ok = IPV4_PATTERN.fullmatch(record.client_ip)
-            domain_ok = DOMAIN_PATTERN.fullmatch(record.domain)
-            if not ip_ok or not domain_ok:
-                logger.warning("Рядок %d пропущено: некоректний IP або домен", number)
-                continue
-            yield record
+    if path.exists():
+        try:
+            with path.open(encoding="utf-8", newline="") as file:
+                for number, row in enumerate(csv.DictReader(file), start=2):
+                    try:
+                        record = DnsRecord(
+                            timestamp=datetime.fromisoformat(row["Timestamp"]),
+                            client_ip=row["ClientIP"].strip(),
+                            domain=row["Domain"].strip().lower(),
+                            query_type=row["QueryType"].strip().upper(),
+                        )
+                    except (KeyError, ValueError, AttributeError):
+                        logger.warning("Рядок %d пропущено: некоректні дані", number)
+                        continue
+                    except TypeError as e:
+                        logger.warning(
+                            "Рядок %d пропущено через неочікувану помилку: %s",
+                            number,
+                            e,
+                        )
+                        continue
+
+                    ip_ok = IPV4_PATTERN.fullmatch(record.client_ip)
+                    domain_ok = DOMAIN_PATTERN.fullmatch(record.domain)
+                    if not ip_ok or not domain_ok:
+                        logger.warning(
+                            "Рядок %d пропущено: некоректний IP або домен", number
+                        )
+                        continue
+                    yield record
+        except OSError:
+            pass
 
 
 def check_record(
@@ -110,24 +130,27 @@ def analyze(
 
 def write_alerts_csv(alerts: list[Alert], path: Path) -> None:
     """Записує підозрілі запити у CSV-файл."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("w", encoding="utf-8", newline="") as file:
-        writer = csv.writer(file)
-        writer.writerow(
-            ["Timestamp", "ClientIP", "Domain", "QueryType", "AlertKind", "Reason"]
-        )
-        for alert in alerts:
-            rec = alert.record
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("w", encoding="utf-8", newline="") as file:
+            writer = csv.writer(file)
             writer.writerow(
-                [
-                    rec.timestamp.isoformat(),
-                    rec.client_ip,
-                    rec.domain,
-                    rec.query_type,
-                    alert.kind,
-                    alert.reason,
-                ]
+                ["Timestamp", "ClientIP", "Domain", "QueryType", "AlertKind", "Reason"]
             )
+            for alert in alerts:
+                rec = alert.record
+                writer.writerow(
+                    [
+                        rec.timestamp.isoformat(),
+                        rec.client_ip,
+                        rec.domain,
+                        rec.query_type,
+                        alert.kind,
+                        alert.reason,
+                    ]
+                )
+    except OSError as error:
+        logger.error("Не вдалося зберегти звіт у файл %s: %s", path, error)
 
 
 def configure_logging(log_file: Path) -> None:
@@ -151,15 +174,17 @@ def run_analyze(
 ) -> int:
     """Запускає аналіз і друкує звіт. Повертає код завершення (0 — успіх)."""
     configure_logging(out_csv.with_suffix(".log"))
+
+    if not dns_log.exists():
+        print(f"[ERROR] Журнал DNS не знайдено: {dns_log}")
+        return 1
+
     try:
         blacklist = load_blacklist(blacklist_path)
         logger.info("Parsing DNS log file %s...", dns_log)
         total, stats, alerts = analyze(dns_log, blacklist, min_domain_len)
-    except FileNotFoundError as error:
-        print(f"[ERROR] Файл не знайдено: {error.filename}")
-        return 1
-    except OSError as error:
-        print(f"[ERROR] Не вдалося прочитати файл: {error}")
+    except Exception as error:  # noqa: BLE001
+        print(f"[ERROR] Сталася непередбачена критична помилка: {error}")
         return 1
 
     logger.info("Processed %d DNS query records.", total)
